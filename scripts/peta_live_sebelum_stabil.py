@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Peta semantik LANGSUNG (permintaan dosen): kamera ZED -> deteksi objek (YOLO-seg) -> posisi ruangan -> pelacak objek -> peta di layar.
+Tujuan: melihat apakah objek ikut BERPINDAH saat benda dipindah. Peta memakai pelacak (bukan akumulasi semua frame), jadi benda yang pindah
+tidak meninggalkan "hantu" selamanya.
+
+  source ~/ta/venv_gpu/bin/activate
+  python ~/ta/scripts/peta_live.py --sumber kamera --tampil --durasi 150            # langsung di monitor
+  python ~/ta/scripts/peta_live.py --sumber svo --svo <file.svo2> --durasi 15       # uji dari rekaman (tanpa monitor)
+
+Keluaran: ~/ta/rekam_peta_live/<waktu>/  rekam.svo2 (bahan mentah), video_peta.mp4, snap_*.png, kejadian.csv, jejak_objek.csv, peta_terakhir.json, ringkasan.md.
+Aturan pelacak (dicatat apa adanya di ringkasan): asosiasi kelas sama <= 0,30 m; objek 'ada' setelah 4 deteksi; 'hilang' bila tidak terlihat 4 dtk
+(furnitur 20 dtk); PINDAH bila posisi bergeser > 0,15 m lalu diam 1,5 dtk, atau objek hilang di A dan muncul di B (kelas sama) dalam 12 dtk.
+Kalibrasi pose = U2 (kamera tidak boleh bergeser dari rekaman U2; dicek dengan ORB di awal).
+"""
+import os, sys, json, time, math, csv, argparse, datetime
+sys.path.insert(0, '/home/labros/ta/scripts')
+import numpy as np, cv2
+
+TA = '/home/labros/ta'
+ap = argparse.ArgumentParser()
+ap.add_argument('--sumber', default='kamera', choices=['kamera', 'svo']); ap.add_argument('--svo', default='')
+ap.add_argument('--durasi', type=float, default=150); ap.add_argument('--tampil', action='store_true'); ap.add_argument('--rekam-svo', action='store_true')
+ap.add_argument('--kal', default=f'{TA}/ukur_20261130/sesi/U2_terang_kalibrasi.json'); ap.add_argument('--bobot', default=f'{TA}/runs/T1T2_seg25_B/weights/best.pt')
+ap.add_argument('--conf', type=float, default=0.25); ap.add_argument('--baseline', type=float, default=15.0); ap.add_argument('--fps-kamera', type=int, default=15)
+ap.add_argument('--orang-bobot', default=f'{TA}/yolov8n-seg.pt'); ap.add_argument('--tunggu-enter', action='store_true', help='kamera BARU dinyalakan setelah ENTER di jendela SIAP'); ap.add_argument('--orang-di-peta', action='store_true'); ap.add_argument('--tanpa-preview', action='store_true'); ap.add_argument('--keluar', default=''); a = ap.parse_args()
+
+import torch
+import peta_v2_proses as vp
+import peta_v2_analisis as va
+from ultralytics import YOLO
+import pyzed.sl as sl
+
+PAL = json.load(open(f'{TA}/gambar_peta_rapi/palet_kelas25.json')); hexbgr = lambda h: (int(h[5:7], 16), int(h[3:5], 16), int(h[1:3], 16))
+WARNA = {k: hexbgr(v) for k, v in PAL.items()}
+STAT = {'table', 'bed', 'dish_rack', 'water_gallon'}; LX, LY = 5.4, 3.6
+R_ASOC, N_KONF, T_HILANG, T_HILANG_STAT, T_PASANG, GESER_MIN, T_DIAM = 0.30, 4, 4.0, 20.0, 12.0, 0.25, 3.0
+LW_KURSI = 0.42
+
+# ------------------------------------------------------------------ keluaran
+out = a.keluar or f'{TA}/rekam_peta_live/skenario_{datetime.datetime.now():%Y%m%d_%H%M%S}'; os.makedirs(out, exist_ok=False)
+kal = json.load(open(a.kal)); R = np.array(kal['R']); T = np.array(kal['t']); ARAH = R @ np.array([0, 0, 1.0])
+f_kej = open(f'{out}/kejadian.csv', 'w', newline=''); w_kej = csv.writer(f_kej); w_kej.writerow(['t_detik', 'jenis', 'kelas', 'dari_x', 'dari_y', 'ke_x', 'ke_y', 'jarak_m', 'id_objek'])
+f_ora = open(f'{out}/posisi_orang.csv', 'w', newline=''); w_ora = csv.writer(f_ora); w_ora.writerow(['t_detik', 'x', 'y', 'skor'])
+f_ms = open(f'{out}/ms_per_frame.csv', 'w', newline=''); w_ms = csv.writer(f_ms); w_ms.writerow(['frame', 't_detik', 'ms_total_iterasi', 'ms_ambil_frame', 'ms_deteksi', 'ms_pelacak', 'ms_gambar_rekam_tampil', 'objek_di_peta', 'orang_terdeteksi'])
+MS_LAST = MS_AVG = MS_MAX = 0.0; MS_LIST = []
+f_jej = open(f'{out}/jejak_objek.csv', 'w', newline=''); w_jej = csv.writer(f_jej); w_jej.writerow(['t_detik', 'id_objek', 'kelas', 'status', 'x', 'y', 'skor'])
+
+# ------------------------------------------------------------------ model + kamera (urutan seperti node: torch dulu, baru ZED)
+torch.zeros(8, 8, device='cuda') @ torch.zeros(8, 8, device='cuda')
+pmodel = YOLO(a.orang_bobot); pmodel.predict(np.zeros((720, 1280, 3), np.uint8), imgsz=640, device=0, verbose=False)
+model = YOLO(a.bobot); names = model.names; model.predict(np.zeros((720, 1280, 3), np.uint8), imgsz=vp.P1['imgsz'], device=0, verbose=False); torch.cuda.synchronize()
+init = sl.InitParameters(); init.depth_mode = sl.DEPTH_MODE.NEURAL; init.coordinate_units = sl.UNIT.METER
+if a.sumber == 'svo': init.set_from_svo_file(a.svo); init.svo_real_time_mode = False
+else: init.camera_resolution = sl.RESOLUTION.HD720; init.camera_fps = a.fps_kamera
+WIN = 'Peta semantik langsung - U2 (q = selesai, s = simpan gambar)'
+if a.sumber == 'kamera' and a.tampil and a.tunggu_enter:
+    cv2.namedWindow(WIN, cv2.WINDOW_NORMAL); cv2.resizeWindow(WIN, 1360, 700); cv2.moveWindow(WIN, 0, 0)
+    sc = np.full((700, 1360, 3), 235, np.uint8); cv2.rectangle(sc, (0, 0), (1360, 70), (0, 120, 0), -1); cv2.putText(sc, 'SIAP', (30, 52), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 4, cv2.LINE_AA)
+    for i_, (tx, sz) in enumerate([('Kamera BELUM dinyalakan dan BELUM merekam.', 1.0), ('Model deteksi sudah dimuat. Mode daya Jetson tidak diubah (15W).', 0.8), ('', 0.8), ('Tekan ENTER untuk: menyalakan kamera, menampilkan 2 panel, dan mulai merekam.', 1.0), ('Setelah ENTER: 15 detik pertama = BASELINE (jangan pindahkan benda). Lalu pindahkan benda satu per satu.', 0.8), ('Tombol q = berhenti dan simpan semua file.', 0.8)]):
+        cv2.putText(sc, tx, (40, 150 + i_ * 60), cv2.FONT_HERSHEY_SIMPLEX, sz, (30, 30, 30), 2, cv2.LINE_AA)
+    print('SIAP: menunggu ENTER di jendela monitor. Kamera belum menyala.', flush=True)
+    while True:
+        cv2.imshow(WIN, sc); k_ = cv2.waitKey(50) & 0xFF
+        if k_ in (13, 10): break
+        if k_ == ord('q'): print('dibatalkan sebelum ENTER'); sys.exit(0)
+    cv2.putText(sc, 'Menyalakan kamera... (beberapa detik)', (40, 560), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 200), 3, cv2.LINE_AA); cv2.imshow(WIN, sc); cv2.waitKey(1); print('ENTER diterima: menyalakan kamera', flush=True)
+cam = sl.Camera(); st = cam.open(init)
+if st != sl.ERROR_CODE.SUCCESS: sys.exit(f'GAGAL membuka {a.sumber}: {st} (kamera dipakai proses lain?)')
+if False:      # perekaman SVO dimulai setelah ENTER (lihat mulai_rekam)
+    try:
+        r_ = cam.enable_recording(sl.RecordingParameters(f'{out}/rekam.svo2', sl.SVO_COMPRESSION_MODE.H264)); print('rekam SVO:', r_)
+    except Exception as e: print('rekam SVO gagal:', e)
+XMIN, YMIN = -0.95, -0.12
+img_m, xyz_m = sl.Mat(), sl.Mat()
+def hitung_fov():
+    """Jejak lantai (z=0) dari tepi gambar kamera, dipotong ke bidang peta. Hanya tampilan."""
+    cp_ = cam.get_camera_information().camera_configuration.calibration_parameters.left_cam; pts = []
+    ed = [(u, 0) for u in range(0, 1280, 64)] + [(1279, v) for v in range(0, 720, 60)] + [(u, 719) for u in range(1279, -1, -64)] + [(0, v) for v in range(719, -1, -60)]
+    for u, v in ed:
+        d = R @ np.array([(u - cp_.cx) / cp_.fx, (v - cp_.cy) / cp_.fy, 1.0]); d /= np.linalg.norm(d)
+        s_ = -T[2] / d[2] if d[2] < -0.02 else 12.0 / max(np.hypot(d[0], d[1]), 1e-3); s_ = min(s_, 12.0 / max(np.hypot(d[0], d[1]), 1e-3)); q = T + s_ * d
+        pts.append((float(np.clip(q[0], XMIN, 5.85)), float(np.clip(q[1], YMIN, 3.88))))
+    return pts
+FOV = hitung_fov()
+
+# ------------------------------------------------------------------ pelacak
+class Track:
+    def __init__(s, i, c, x, y, w, h, ang, z, conf, t): s.id, s.cls, s.x, s.y, s.w, s.h, s.ang, s.z, s.conf = i, c, x, y, w, h, ang, z, conf; s.first = s.last = t; s.hits = 1; s.status = 'tentatif'; s.path = [(t, x, y)]; s.anchor = None; s.diam_sejak = None; s.pernah_pindah = False; s.t_hilang = None
+    def poly(s): return cv2.boxPoints(((s.x, s.y), (max(s.w, 0.04), max(s.h, 0.04)), s.ang))
+class Pelacak:
+    def __init__(s): s.tr = []; s.n = 0; s.events = []; s.hilang_p = []; s.muncul_p = []; s.baseline = True; s.mati = []
+    def log(s, t, jenis, c, dari=None, ke=None, d=None, i=None):
+        s.events.append((t, jenis, c, dari, ke, d)); fm = lambda p: ['', ''] if not p else [f'{p[0]:.2f}', f'{p[1]:.2f}']; w_kej.writerow([f'{t:.1f}', jenis, c, *fm(dari), *fm(ke), '' if d is None else f'{d:.2f}', i if i is not None else '']); f_kej.flush()
+    def update(s, dets, t):
+        pakai = set()
+        for d in sorted(dets, key=lambda d: -d['conf']):
+            best, bd = None, R_ASOC
+            for k in s.tr:
+                if k.cls != d['cls'] or id(k) in pakai or k.status == 'hilang': continue
+                dd = math.hypot(k.x - d['x'], k.y - d['y'])
+                if dd <= bd: best, bd = k, dd
+            if best is None:
+                if any(k.cls == d['cls'] and k.status != 'hilang' and math.hypot(k.x - d['x'], k.y - d['y']) <= R_ASOC for k in s.tr): continue      # deteksi ganda objek yang sama
+                k = Track(s.n, d['cls'], d['x'], d['y'], d['w'], d['h'], d['ang'], d['z'], d['conf'], t); s.n += 1; s.tr.append(k); pakai.add(id(k)); continue
+            k = best; pakai.add(id(k)); al = 0.3
+            k.x, k.y = (1 - al) * k.x + al * d['x'], (1 - al) * k.y + al * d['y']; k.w, k.h, k.ang = 0.8 * k.w + 0.2 * d['w'], 0.8 * k.h + 0.2 * d['h'], d['ang']; k.z, k.conf = d['z'], 0.8 * k.conf + 0.2 * d['conf']; k.last = t; k.hits += 1; k.path.append((t, k.x, k.y))
+            if k.status == 'tentatif' and k.hits >= N_KONF:
+                k.status = 'ada'; k.anchor = (k.x, k.y)
+                if not s.baseline: s.log(t, 'MUNCUL', k.cls, ke=(k.x, k.y), i=k.id); s.muncul_p.append((t, k.cls, (k.x, k.y), k.id)); s.pasang(t)
+        for k in list(s.tr):
+            lim = T_HILANG_STAT if k.cls in STAT else T_HILANG
+            if k.status == 'tentatif' and t - k.last > 1.5: s.tr.remove(k); continue
+            if k.status in ('ada', 'bergerak') and t - k.last > lim:
+                k.status = 'hilang'; k.t_hilang = t
+                if not s.baseline: s.log(t, 'HILANG', k.cls, dari=(k.x, k.y), i=k.id); s.hilang_p.append((t, k.cls, (k.x, k.y), k.id)); s.pasang(t)
+            if k.status == 'hilang' and t - k.t_hilang > 20: s.tr.remove(k); continue
+            if k.status in ('ada', 'bergerak') and t - k.last < 1.0:      # bergerak / diam / pindah (mengikuti jejak)
+                lama = [p for p in k.path if t - p[0] >= 1.0]; v = math.hypot(k.x - lama[-1][1], k.y - lama[-1][2]) / max(t - lama[-1][0], 1e-3) if lama else 0.0
+                if v > 0.12: k.status = 'bergerak'; k.diam_sejak = None
+                else:
+                    if k.status == 'bergerak': k.status = 'ada'; k.diam_sejak = t
+                    if k.diam_sejak is None: k.diam_sejak = t
+                    if k.anchor and t - k.diam_sejak >= T_DIAM:
+                        d = math.hypot(k.x - k.anchor[0], k.y - k.anchor[1])
+                        if d > GESER_MIN and not s.baseline: s.log(t, 'PINDAH', k.cls, dari=k.anchor, ke=(k.x, k.y), d=d, i=k.id); k.pernah_pindah = True
+                        if d > GESER_MIN or s.baseline: k.anchor = (k.x, k.y)
+        for i, k1 in enumerate(list(s.tr)):      # gabungkan pelacak kelas sama yang saling mendekat (objek ganda)
+            for k2 in list(s.tr)[i + 1:]:
+                if k1 in s.tr and k2 in s.tr and k1.cls == k2.cls and k1.status != 'hilang' and k2.status != 'hilang' and math.hypot(k1.x - k2.x, k1.y - k2.y) < 0.20:
+                    s.tr.remove(k2 if k1.hits >= k2.hits else k1)
+        s.hilang_p = [e for e in s.hilang_p if t - e[0] < T_PASANG]; s.muncul_p = [e for e in s.muncul_p if t - e[0] < T_PASANG]
+    def pasang(s, t):      # hilang di A + muncul di B (kelas sama, <= 12 dtk) -> PINDAH
+        for h in list(s.hilang_p):
+            for m in list(s.muncul_p):
+                if h[1] == m[1] and h[3] != m[3]:
+                    d = math.hypot(h[2][0] - m[2][0], h[2][1] - m[2][1])
+                    if d > GESER_MIN: s.log(t, 'PINDAH', h[1], dari=h[2], ke=m[2], d=d, i=m[3]); s.hilang_p.remove(h); s.muncul_p.remove(m); return
+    def aktif(s): return [k for k in s.tr if k.status in ('ada', 'bergerak')]
+
+# ------------------------------------------------------------------ deteksi per frame
+def deteksi(bgr, xyz):
+    """Orang (COCO) dan objek (25 kelas). Operasi hanya pada kotak pembatas tiap mask (cepat); mask dibinarkan di GPU sebelum dipindah ke CPU."""
+    out_ = []; ov = bgr.copy(); orang = []; pm_all = np.zeros(bgr.shape[:2], bool); lab = []
+    def kotak(mk):
+        x0, y0, w_, h_ = cv2.boundingRect(mk); return x0, y0, w_, h_, mk[y0:y0 + h_, x0:x0 + w_]
+    def titik(sub, x0, y0, w_, h_):
+        reg = xyz[y0:y0 + h_, x0:x0 + w_]; pts = reg[cv2.erode(sub, vp.KER).astype(bool)]; pts = pts[np.isfinite(pts).all(1)]
+        if len(pts) < 20: pts = reg[sub.astype(bool)]; pts = pts[np.isfinite(pts).all(1)]
+        return pts
+    def warna(sb, x0, y0, w_, h_, col, al):
+        reg = ov[y0:y0 + h_, x0:x0 + w_]; reg[sb] = ((1 - al) * reg[sb] + al * np.array(col)).astype(np.uint8)
+    rp = pmodel.predict(bgr, conf=0.35, classes=[0], imgsz=640, retina_masks=True, device=0, verbose=False)[0]
+    if rp.masks is not None:
+        for mk, cf in zip((rp.masks.data > 0.5).to(torch.uint8).cpu().numpy(), rp.boxes.conf.cpu().numpy()):
+            x0, y0, w_, h_, sub = kotak(mk)
+            if w_ == 0: continue
+            pts = titik(sub, x0, y0, w_, h_)
+            if len(pts) < 30: continue
+            G = pts @ R.T + T; sb = sub.astype(bool); warna(sb, x0, y0, w_, h_, (0, 140, 255), 0.55); pm_all[y0:y0 + h_, x0:x0 + w_] |= sb
+            orang.append(dict(x=float(np.median(G[:, 0])), y=float(np.median(G[:, 1])), conf=float(cf))); lab.append(('person', float(cf), x0, y0, (0, 140, 255)))
+    r = model.predict(bgr, conf=a.conf, iou=vp.P1['iou'], imgsz=vp.P1['imgsz'], retina_masks=vp.P1['retina_masks'], max_det=vp.P1['max_det'], device=0, verbose=False)[0]
+    if r.masks is not None:
+        M = (r.masks.data > 0.5).to(torch.uint8).cpu().numpy(); CL = r.boxes.cls.cpu().numpy().astype(int); CF = r.boxes.conf.cpu().numpy()
+        for mk, c, cf in zip(M, CL, CF):
+            x0, y0, w_, h_, sub = kotak(mk)
+            if w_ == 0: continue
+            sb = sub.astype(bool)
+            if pm_all[y0:y0 + h_, x0:x0 + w_][sb].mean() > 0.5: continue      # deteksi di badan orang bukan benda
+            cn = names[c]; pts = titik(sub, x0, y0, w_, h_)
+            if len(pts) < 8: continue
+            G = pts @ R.T + T; cx, cy, cz = np.median(G, 0); col = WARNA.get(cn, (200, 200, 200)); warna(sb, x0, y0, w_, h_, col, 0.45); lab.append((cn, float(cf), x0, y0, (255, 255, 255)))
+            if not (0 <= cx <= LX and 0 <= cy <= LY): continue
+            if cn not in STAT:      # buang titik terseret kedalaman: jendela 0,5 m dari sisi terdekat kamera
+                dxy = np.hypot(G[:, 0] - T[0], G[:, 1] - T[1]); G = G[dxy <= np.percentile(dxy, 3) + 0.5]
+            if len(G) >= 10:
+                rect, _ = va.jejak(G[:, :2]); (rx, ry), (rw, rh), ang = rect; w2, h2 = max(rw, rh), min(rw, rh)
+            else: rx, ry, w2, h2, ang = cx, cy, 0.1, 0.1, 0.0
+            if cn == 'chair': w2 = h2 = LW_KURSI
+            out_.append(dict(cls=cn, conf=float(cf), x=float(rx), y=float(ry), z=float(cz), w=float(w2), h=float(h2), ang=float(ang)))
+    placed = []      # label kelas + skor di kamera, tidak saling menimpa
+    for tx, cf, x0, y0, colr in sorted(lab, key=lambda l: -l[1]):
+        s_ = f'{tx} {cf:.2f}'; (tw, th), _ = cv2.getTextSize(s_, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+        for dy in (-8, -34, -60, th + 10, th + 36):
+            yy = y0 + dy; bx = (x0, yy - th - 2, x0 + tw, yy + 6)
+            if bx[1] < 0 or bx[3] > 719 or bx[2] > 1279: continue
+            if any(not (bx[2] < q[0] or bx[0] > q[2] or bx[3] < q[1] or bx[1] > q[3]) for q in placed): continue
+            placed.append(bx); cv2.putText(ov, s_, (x0, yy), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA); cv2.putText(ov, s_, (x0, yy), cv2.FONT_HERSHEY_SIMPLEX, 0.7, colr, 2, cv2.LINE_AA); break
+    return out_, ov, orang
+
+# ------------------------------------------------------------------ tampilan
+ORANG_NOW = []; ORANG_TRAIL = []
+CW, CH = 1360, 700; S = 104; XMIN, YMIN = -0.95, -0.12; MX0, MY0 = 650, 66
+P = lambda x, y: (int(MX0 + (x - XMIN) * S), int(MY0 + (y - YMIN) * S))
+def teks(img, s, p, sc=0.55, col=(255, 255, 255), th=1):
+    cv2.putText(img, s, p, cv2.FONT_HERSHEY_SIMPLEX, sc, (0, 0, 0), th + 2, cv2.LINE_AA); cv2.putText(img, s, p, cv2.FONT_HERSHEY_SIMPLEX, sc, col, th, cv2.LINE_AA)
+def gambar_peta(tr, t, fase, fps, ov, info):
+    cvs = np.full((CH, CW, 3), 245, np.uint8); mp = cvs[MY0 - 0:MY0 + int(4.0 * S), MX0:MX0 + int(6.8 * S)]; mp[:] = (250, 250, 250)
+    for x in np.arange(-0.5, 5.9, 0.5): cv2.line(cvs, P(x, -0.12), P(x, 3.88), (215, 215, 215), 1)
+    for y in np.arange(0, 3.9, 0.5): cv2.line(cvs, P(-0.95, y), P(5.85, y), (215, 215, 215), 1)
+    for x in range(-0, 6): teks(cvs, str(x), (P(x, 0)[0] - 4, P(0, 3.86)[1] + 14), 0.45, (60, 60, 60))
+    for y in range(0, 4): teks(cvs, str(y), (MX0 + 2, P(0, y)[1] + 5), 0.45, (60, 60, 60))
+    cv2.rectangle(cvs, P(0, 0), P(LX, LY), (156, 78, 31), 3)
+    for kn, (kx, ky) in {'K1': (0, 0), 'K2': (5.4, 0), 'K3': (5.4, 2.67), 'K4': (2.4, 1.8), 'K5': (2.4, 0)}.items(): cv2.drawMarker(cvs, P(kx, ky), (0, 0, 0), cv2.MARKER_DIAMOND, 12, 2); teks(cvs, kn, (P(kx, ky)[0] + 8, P(kx, ky)[1] - 6), 0.4, (0, 0, 0))
+    if FOV:
+        fp = np.array([P(*q) for q in FOV], np.int32); lay = cvs.copy(); cv2.fillPoly(lay, [fp], (200, 200, 255)); cv2.addWeighted(lay, 0.35, cvs, 0.65, 0, cvs); cv2.polylines(cvs, [fp], True, (140, 140, 230), 2, cv2.LINE_AA)
+        teks(cvs, 'area terlihat kamera', (P(0.15, 3.78)[0], P(0.15, 3.78)[1]), 0.42, (110, 110, 200))
+    for i_ in (range(1, len(ORANG_TRAIL)) if a.orang_di_peta else []):
+        q0, q1 = ORANG_TRAIL[i_ - 1], ORANG_TRAIL[i_]
+        if t - q1[0] < 30 and q1[0] - q0[0] < 1.5: cv2.line(cvs, P(q0[1], q0[2]), P(q1[1], q1[2]), (0, 140, 255), 2, cv2.LINE_AA)
+    for o_ in (ORANG_NOW if a.orang_di_peta else []):
+        if XMIN <= o_['x'] <= 5.85 and YMIN <= o_['y'] <= 3.88:
+            pc_ = P(o_['x'], o_['y']); cv2.circle(cvs, pc_, int(0.25 * S), (0, 140, 255), -1, cv2.LINE_AA); cv2.circle(cvs, pc_, int(0.25 * S), (255, 255, 255), 2, cv2.LINE_AA); teks(cvs, 'ORANG', (pc_[0] - 26, pc_[1] + 5), 0.5, (255, 255, 255), 1)
+    c0 = P(T[0], T[1]); cv2.circle(cvs, c0, 7, (0, 0, 190), -1); d = ARAH[:2] / np.linalg.norm(ARAH[:2]); cv2.arrowedLine(cvs, c0, P(T[0] + 0.6 * d[0], T[1] + 0.6 * d[1]), (0, 0, 190), 3, tipLength=0.3); teks(cvs, f'KAMERA ZED 2 (x {T[0]:.1f}; y {T[1]:.1f}; lensa 2,4 m [ukur])', (MX0 + 2, c0[1] - 16), 0.45, (0, 0, 190))
+    for k in tr.tr:      # hantu (baru hilang) + jejak
+        if k.status == 'hilang': cv2.polylines(cvs, [np.array([P(*q) for q in k.poly()], np.int32)], True, (150, 150, 150), 1, cv2.LINE_AA); teks(cvs, f'{k.cls} (lama)', (P(k.x, k.y)[0] - 20, P(k.x, k.y)[1]), 0.4, (120, 120, 120))
+        if k.pernah_pindah or k.status == 'bergerak':
+            pts = [P(p[1], p[2]) for p in k.path if t - p[0] < 40]
+            if len(pts) > 1: cv2.polylines(cvs, [np.array(pts[::2], np.int32)], False, (0, 140, 255), 2, cv2.LINE_AA)
+    LBL = []
+    for k in sorted(tr.aktif(), key=lambda k: -(k.w * k.h)):
+        pl = np.array([P(*q) for q in k.poly()], np.int32); col = WARNA.get(k.cls, (200, 200, 200)); x0_, y0_ = max(int(pl[:, 0].min()) - 2, 0), max(int(pl[:, 1].min()) - 2, 0); x1_, y1_ = min(int(pl[:, 0].max()) + 3, CW), min(int(pl[:, 1].max()) + 3, CH)
+        if x1_ > x0_ and y1_ > y0_: roi = cvs[y0_:y1_, x0_:x1_]; lay = roi.copy(); cv2.fillPoly(lay, [pl - np.array([x0_, y0_])], col); cv2.addWeighted(lay, 0.5, roi, 0.5, 0, roi)
+        cv2.polylines(cvs, [pl], True, (0, 0, 255) if k.status == 'bergerak' else tuple(int(v * 0.5) for v in col), 3 if k.status == 'bergerak' else 2, cv2.LINE_AA)
+        LBL.append((k, P(k.x, k.y), np.array([P(*q) for q in k.poly()])))
+    # label peta: furnitur di tengah, benda kecil digeser + garis penunjuk, tidak saling menimpa
+    terpakai = []; mapbox = (MX0, MY0, MX0 + int(6.8 * S), MY0 + int(4.0 * S))
+    def ov_(a_, b_): return max(0, min(a_[2], b_[2]) - max(a_[0], b_[0])) * max(0, min(a_[3], b_[3]) - max(a_[1], b_[1]))
+    for k, pc, pl in LBL:
+        tx = k.cls + (' *' if k.status == 'bergerak' else ''); (tw, th), _ = cv2.getTextSize(tx, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1); tw += 6; th += 6
+        bw_ = pl[:, 0].max() - pl[:, 0].min(); bh_ = pl[:, 1].max() - pl[:, 1].min(); besar = bw_ >= tw * 1.1 and bh_ >= th * 1.3
+        cands = [(0, 0)] if besar else []
+        cands += [(dx * (bw_ / 2 + tw / 2 + g), dy * (bh_ / 2 + th / 2 + g)) for g in (4, 22, 48, 80) for dx, dy in ((0, -1), (0, 1), (1, 0), (-1, 0), (1, -1), (-1, -1), (1, 1), (-1, 1))]
+        best = None
+        for dx, dy in cands:
+            x_, y_ = pc[0] + dx, pc[1] + dy; bx_ = (x_ - tw / 2, y_ - th / 2, x_ + tw / 2, y_ + th / 2)
+            if bx_[0] < mapbox[0] + 2 or bx_[2] > mapbox[2] - 2 or bx_[1] < mapbox[1] + 2 or bx_[3] > mapbox[3] - 2: continue
+            cost = sum(ov_(bx_, q) for q in terpakai) * 4 + (abs(dx) + abs(dy)) * 0.2
+            if best is None or cost < best[0]: best = (cost, x_, y_, bx_, (dx, dy) != (0, 0))
+        if best is None: continue
+        _, x_, y_, bx_, geser_ = best; terpakai.append(bx_)
+        if geser_: cv2.line(cvs, (int(pc[0]), int(pc[1])), (int(x_), int(y_)), (90, 90, 90), 1, cv2.LINE_AA); cv2.circle(cvs, (int(pc[0]), int(pc[1])), 2, (90, 90, 90), -1)
+        cv2.rectangle(cvs, (int(bx_[0]), int(bx_[1])), (int(bx_[2]), int(bx_[3])), (255, 255, 255), -1); cv2.rectangle(cvs, (int(bx_[0]), int(bx_[1])), (int(bx_[2]), int(bx_[3])), tuple(int(v * 0.6) for v in WARNA.get(k.cls, (150, 150, 150))), 1)
+        cv2.putText(cvs, tx, (int(bx_[0] + 3), int(bx_[3] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (20, 20, 20), 1, cv2.LINE_AA)
+    # panel kiri: kamera + kejadian
+    cvs[66:66 + 346, 12:12 + 615] = cv2.resize(ov, (615, 346)); cv2.rectangle(cvs, (12, 66), (627, 412), (80, 80, 80), 1); teks(cvs, 'KAMERA ZED 2 langsung (kelas + skor; oranye = person)', (12, 58), 0.5, (40, 40, 40)); teks(cvs, 'PETA SEMANTIK tampak atas, ruang 5,4 x 3,6 m', (MX0, 58), 0.5, (40, 40, 40))
+    teks(cvs, 'Kejadian (objek pindah)', (12, 440), 0.55, (40, 40, 40))
+    for i, e in enumerate(tr.events[-8:][::-1]):
+        tt, j, c, dr, ke, dj = e; s = f'{tt:6.1f}s {j} {c}' + (f' {dj:.2f} m' if dj else '') + (f' ({dr[0]:.1f};{dr[1]:.1f})->({ke[0]:.1f};{ke[1]:.1f})' if (dr and ke) else (f' @({(dr or ke)[0]:.1f};{(dr or ke)[1]:.1f})' if (dr or ke) else ''))
+        teks(cvs, s, (12, 466 + i * 22), 0.42, (0, 0, 160) if j == 'PINDAH' else (60, 60, 60))
+    if not tr.events: teks(cvs, '(belum ada kejadian)', (12, 466), 0.45, (100, 100, 100))
+    cv2.rectangle(cvs, (0, 0), (CW, 40), (60, 60, 60), -1)
+    teks(cvs, f'PETA SEMANTIK LANGSUNG  U2  t={t:5.1f}s  {fps:3.1f} FPS  {MS_LAST:3.0f} ms/frame (rata2 {MS_AVG:3.0f}, maks {MS_MAX:3.0f})  objek di peta: {len(tr.aktif())}  person: {len(ORANG_NOW)}', (10, 27), 0.58, (255, 255, 255))
+    cv2.rectangle(cvs, (0, CH - 36), (CW, CH), (0, 120, 0) if fase.startswith('SIAP') else (0, 140, 220), -1); teks(cvs, fase, (10, CH - 11), 0.58, (255, 255, 255)); teks(cvs, info, (1120, CH - 11), 0.5, (255, 255, 255))
+    return cvs
+
+# ------------------------------------------------------------------ cek kamera tidak bergeser (ORB terhadap frame U2)
+def cek_geser(bgr):
+    ref = cv2.imread(f'{TA}/gambar_peta_rapi/peta_3d/diagnosa_kursi/frame_U2_terang_f300.png')
+    if ref is None: return None
+    o = cv2.ORB_create(3000); g1, g2 = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY), cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY); k1, d1 = o.detectAndCompute(g1, None); k2, d2 = o.detectAndCompute(g2, None)
+    if d1 is None or d2 is None: return None
+    m = sorted(cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(d1, d2), key=lambda x: x.distance)[:300]
+    return float(np.median(np.linalg.norm(np.float32([k2[x.trainIdx].pt for x in m]) - np.float32([k1[x.queryIdx].pt for x in m]), axis=1))) if len(m) >= 20 else None
+
+# ------------------------------------------------------------------ loop utama
+TL_PREV = 0.0; tr = Pelacak(); t0 = time.time(); n = 0; fps = 0.0; tfps = time.time(); geser = None; vw = None; WIN = 'Peta semantik langsung - U2 (q = selesai, s = simpan gambar)'; sn_t = -99; frame_idx = 0
+if a.tampil:
+    cv2.namedWindow(WIN, cv2.WINDOW_NORMAL); cv2.resizeWindow(WIN, CW, CH); cv2.moveWindow(WIN, 0, 0)
+    try: cv2.setWindowProperty(WIN, cv2.WND_PROP_TOPMOST, 1)
+    except Exception: pass
+
+def mulai_rekam():
+    if a.sumber == 'kamera' and a.rekam_svo:
+        try: print('rekam SVO:', cam.enable_recording(sl.RecordingParameters(f'{out}/rekam.svo2', sl.SVO_COMPRESSION_MODE.H264)))
+        except Exception as e: print('rekam SVO gagal:', e)
+
+def preview():
+    """Tampilan kamera langsung SEBELUM mulai. Tidak ada deteksi, pelacakan, atau perekaman. ENTER = mulai, q = batal."""
+    cp = cam.get_camera_information().camera_configuration.calibration_parameters.left_cam; fx, fy, cx0, cy0 = cp.fx, cp.fy, cp.cx, cp.cy
+    def proj(Pm): C = (np.asarray(Pm, float) - T) @ R; return np.stack([fx * C[:, 0] / C[:, 2] + cx0, fy * C[:, 1] / C[:, 2] + cy0], 1).astype(int)
+    kk = {'K1': (0, 0, 0), 'K2': (5.4, 0, 0), 'K3': (5.4, 2.67, 0), 'K4': (2.4, 1.8, 0), 'K5': (2.4, 0, 0)}; room = [(0, 0, 0), (5.4, 0, 0), (5.4, 3.6, 0), (0, 3.6, 0)]
+    kosong = Pelacak(); g = None; i = 0; print('PREVIEW tampil di monitor. Menunggu ENTER. Belum merekam.')
+    while True:
+        if cam.grab() != sl.ERROR_CODE.SUCCESS: time.sleep(0.05); continue
+        cam.retrieve_image(img_m, sl.VIEW.LEFT); im = np.ascontiguousarray(img_m.get_data()[:, :, :3]).copy(); i += 1
+        if i % 20 == 1: g = cek_geser(im)
+        cv2.polylines(im, [proj(room)], True, (156, 78, 31), 3, cv2.LINE_AA)
+        for nm, pt in kk.items():
+            u, v = proj([pt])[0]; cv2.drawMarker(im, (int(u), int(v)), (0, 0, 255), cv2.MARKER_DIAMOND, 16, 2); teks(im, nm, (int(u) + 10, int(v) - 8), 0.6, (255, 255, 255))
+        ok = g is not None and g <= 3; txt = 'geser kamera terhadap rekaman U2: ' + ('?' if g is None else f'{g:.1f} px') + ('  (OK)' if ok else ('  (PERIKSA: kamera bergeser?)' if g is not None else ''))
+        cvs = gambar_peta(kosong, 0.0, 'PREVIEW - BELUM MEREKAM, BELUM MEMETAKAN.   Tekan ENTER untuk MULAI (baseline 10 dtk, lalu pindahkan benda)', 0.0, im, txt)
+        cv2.rectangle(cvs, (0, 0), (CW, 40), (60, 60, 60), -1); teks(cvs, 'PETA SEMANTIK LANGSUNG  U2  -  PREVIEW (peta mulai terisi setelah ENTER)', (10, 27), 0.65, (255, 255, 255))
+        cv2.imshow(WIN, cvs); k = cv2.waitKey(1) & 0xFF
+        if k in (13, 10): return True
+        if k not in (255, 0): print(f'[preview] tombol diterima: kode {k}', flush=True)
+
+if a.tampil and a.sumber == 'kamera' and not a.tanpa_preview and not a.tunggu_enter:
+    if not preview():
+        print('dibatalkan sebelum mulai'); f_kej.close(); f_jej.close(); cam.close(); cv2.destroyAllWindows(); sys.exit(0)
+    mulai_rekam(); t0 = time.time(); tfps = time.time(); print('MULAI (ENTER ditekan)')
+else: mulai_rekam(); t0 = time.time(); tfps = time.time()
+vw = cv2.VideoWriter(f'{out}/video_peta.mp4', cv2.VideoWriter_fourcc(*'mp4v'), 5, (CW, CH)); vk = cv2.VideoWriter(f'{out}/video_kamera.mp4', cv2.VideoWriter_fourcc(*'mp4v'), 5, (1280, 720)); vt = 0.0
+try:
+    while True:
+        tl0 = time.perf_counter()
+        if cam.grab() != sl.ERROR_CODE.SUCCESS: break
+        t = (time.time() - t0) if a.sumber == 'kamera' else frame_idx / max(cam.get_camera_information().camera_configuration.fps, 1); frame_idx += 1
+        if t > a.durasi: break
+        cam.retrieve_image(img_m, sl.VIEW.LEFT); cam.retrieve_measure(xyz_m, sl.MEASURE.XYZ)
+        bgr = np.ascontiguousarray(img_m.get_data()[:, :, :3]); xyz = xyz_m.get_data()[:, :, :3]
+        if geser is None: geser = cek_geser(bgr); print('geser kamera terhadap rekaman U2 (ORB, piksel, median):', geser)
+        tg1 = time.perf_counter(); dets, ov, orang = deteksi(bgr, xyz); tg2 = time.perf_counter(); ORANG_NOW = orang
+        for o_ in orang: ORANG_TRAIL.append((t, o_['x'], o_['y'])); w_ora.writerow([f'{t:.1f}', f"{o_['x']:.3f}", f"{o_['y']:.3f}", f"{o_['conf']:.2f}"])
+        tr.baseline = t < a.baseline; tr.update(dets, t); n += 1; tg3 = time.perf_counter()
+        if n % 5 == 0: fps = 5 / max(time.time() - tfps, 1e-3); tfps = time.time()
+        for k in tr.aktif():
+            if n % 3 == 0: w_jej.writerow([f'{t:.1f}', k.id, k.cls, k.status, f'{k.x:.3f}', f'{k.y:.3f}', f'{k.conf:.2f}'])
+        fase = (f'BASELINE {a.baseline - t:3.0f} dtk: jangan pindahkan benda, jangan sentuh kamera' if tr.baseline else 'SIAP: pindahkan satu benda, lalu lepaskan tangan 3 detik   (q = berhenti)')
+        info = (f'geser kamera {geser:.1f} px' + (' (!)' if geser > 6 else '')) if geser is not None else ''
+        cvs = gambar_peta(tr, t, fase, fps, ov, info)
+        while vt <= t: vw.write(cvs); vk.write(ov); vt += 0.2      # video berpatokan waktu nyata (5 gambar/dtk)
+        if t - sn_t >= 10 or (tr.events and tr.events[-1][0] == t): cv2.imwrite(f'{out}/snap_{t:06.1f}s.png', cvs); sn_t = t
+        tg4 = time.perf_counter(); tot = (tl0 - TL_PREV) * 1000 if TL_PREV else (tg4 - tl0) * 1000; TL_PREV = tl0
+        if n > 1: MS_LIST.append(tot); MS_LAST = tot; MS_AVG = sum(MS_LIST) / len(MS_LIST); MS_MAX = max(MS_LIST)
+        w_ms.writerow([n, f'{t:.2f}', f'{tot:.1f}', f'{(tg1 - tl0) * 1000:.1f}', f'{(tg2 - tg1) * 1000:.1f}', f'{(tg3 - tg2) * 1000:.1f}', f'{(tg4 - tg3) * 1000:.1f}', len(tr.aktif()), len(orang)]); f_ms.flush()
+        if a.tampil:
+            cv2.imshow(WIN, cvs); kk = cv2.waitKey(1) & 0xFF
+            if kk == ord('q'): break
+            if kk == ord('s'): cv2.imwrite(f'{out}/snap_manual_{t:06.1f}s.png', cvs)
+finally:
+    akhir = tr.aktif(); T_akhir = (time.time() - t0) if a.sumber == 'kamera' else frame_idx / 15
+    if vw: vw.release()
+    try: vk.release()
+    except Exception: pass
+    cv2.imwrite(f'{out}/peta_akhir.png', gambar_peta(tr, T_akhir if a.sumber == 'kamera' else t, 'AKHIR', fps, np.zeros((720, 1280, 3), np.uint8), '')) if 't' in dir() else None
+    json.dump(dict(waktu_detik=round(T_akhir, 1), frame=n, objek=[dict(id=k.id, kelas=k.cls, status=k.status, x=round(k.x, 3), y=round(k.y, 3), panjang=round(max(k.w, k.h), 3), lebar=round(min(k.w, k.h), 3), skor=round(k.conf, 2), pernah_pindah=k.pernah_pindah) for k in akhir]), open(f'{out}/peta_terakhir.json', 'w'), indent=1)
+    cnt = {}
+    for k in akhir: cnt[k.cls] = cnt.get(k.cls, 0) + 1
+    with open(f'{out}/ringkasan.md', 'w') as f:
+        f.write(f'# Rekaman peta langsung U2\n\n- sumber: {a.sumber}; durasi {T_akhir:.1f} dtk; frame diproses {n}; FPS rata-rata {n / max(T_akhir, 1e-3):.2f}\n- geser kamera terhadap rekaman U2 (ORB, median, piksel): {geser}\n- bobot {a.bobot}; conf {a.conf}; kalibrasi {a.kal}\n- aturan pelacak: asosiasi <= {R_ASOC} m; ada setelah {N_KONF} deteksi; hilang setelah {T_HILANG} dtk (furnitur {T_HILANG_STAT} dtk); PINDAH bila bergeser > {GESER_MIN} m lalu diam {T_DIAM} dtk, atau hilang di A dan muncul di B dalam {T_PASANG} dtk\n- baseline (tanpa kejadian): {a.baseline} dtk pertama\n\n## Objek di akhir\n')
+        for c, v in sorted(cnt.items()): f.write(f'- {c}: {v}\n')
+        f.write('\n## Kejadian\n\n| t (dtk) | jenis | kelas | dari (x;y) | ke (x;y) | jarak (m) |\n|---|---|---|---|---|---|\n')
+        for e in tr.events: f.write(f"| {e[0]:.1f} | {e[1]} | {e[2]} | {'' if not e[3] else '%.2f;%.2f' % e[3]} | {'' if not e[4] else '%.2f;%.2f' % e[4]} | {'' if e[5] is None else '%.2f' % e[5]} |\n")
+        if not tr.events: f.write('| (tidak ada kejadian tercatat) | | | | | |\n')
+    f_ms.close()
+    with open(f'{out}/ringkasan.md', 'a') as f:
+        npin = sum(1 for e in tr.events if e[1] == 'PINDAH'); f.write(f'\n## Ringkasan kinerja\n\n- durasi {T_akhir:.1f} dtk; kejadian PINDAH {npin} (MUNCUL/HILANG {len(tr.events) - npin})\n- ms per iterasi: rata-rata {MS_AVG:.0f}, maksimum {MS_MAX:.0f}; FPS rata-rata {n / max(T_akhir, 1e-3):.2f}\n- kursi di peta pada akhir: {sum(1 for k in akhir if k.cls == "chair")}\n- person tidak dimasukkan ke peta (hanya posisi di posisi_orang.csv); deteksi yang menimpa badan orang (>50%) dibuang\n\n## File\n\n')
+        for fn in sorted(os.listdir(out)): f.write(f'- {out}/{fn}\n')
+    f_kej.close(); f_jej.close(); f_ora.close()
+    try: cam.disable_recording()
+    except Exception: pass
+    cam.close(); cv2.destroyAllWindows(); print('selesai ->', out)

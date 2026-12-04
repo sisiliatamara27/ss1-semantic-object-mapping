@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pt
+*.engine
+*.onnx
+*.svo
+*.svo2
+*.avi
+*.mp4
+*.zip
+*.sqlite3
+venv*/

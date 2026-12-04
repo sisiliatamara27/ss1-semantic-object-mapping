@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Peta Semantik 2D</title>
+<style>
+:root{--bg:#f4f4f2;--panel:#ffffff;--ink:#1d1d1b;--muted:#5c5b57;--line:#d6d5d0;--acc:#1f4e9a;--btn:#ecebe7}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#1b1b1a;--panel:#252523;--ink:#ecebe7;--muted:#a9a8a2;--line:#3b3b38;--acc:#7aa7ef;--btn:#323230}}
+:root[data-theme="dark"]{--bg:#1b1b1a;--panel:#252523;--ink:#ecebe7;--muted:#a9a8a2;--line:#3b3b38;--acc:#7aa7ef;--btn:#323230}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+#app{display:flex;height:100%}
+#side{width:300px;flex:none;background:var(--panel);border-right:1px solid var(--line);padding:14px 16px;overflow:auto}
+#main{flex:1;position:relative;min-width:0}
+canvas{display:block;width:100%;height:100%;cursor:grab}
+canvas.drag{cursor:grabbing}
+h1{font-size:17px;margin:0 0 2px}
+.sub{color:#b3261e;font-weight:600;font-size:13px;margin-bottom:12px}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:16px 0 6px}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+button{font:inherit;padding:6px 12px;border:1px solid var(--line);background:var(--btn);color:var(--ink);border-radius:6px;cursor:pointer}
+button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.leg{display:flex;align-items:center;gap:8px;margin:4px 0}
+.sw{width:22px;height:14px;border:2px solid #222;flex:none;border-radius:2px}
+.note{color:var(--muted);font-size:12.5px;margin-top:6px}
+#tip{position:absolute;pointer-events:none;background:rgba(20,20,20,.92);color:#fff;padding:8px 10px;border-radius:6px;font-size:13px;max-width:340px;display:none;z-index:5}
+#tip b{font-size:14px}
+#help{position:absolute;right:10px;bottom:10px;background:rgba(0,0,0,.55);color:#fff;font-size:12px;padding:5px 8px;border-radius:5px}
+@media (max-width:700px){#app{flex-direction:column}#side{width:auto;max-height:42%;border-right:0;border-bottom:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="side">
+    <h1>Peta semantik 2D</h1>
+    <div class="sub" id="ket"></div>
+    <h2>Sesi</h2>
+    <div class="row" id="sesi"></div>
+    <h2>Lapisan</h2>
+    <div class="row"><button id="bStat" class="on">Statis</button><button id="bDyn" class="on">Dinamis</button><button id="bFit">Pas layar</button></div>
+    <h2>Legenda (kelas yang muncul)</h2>
+    <div id="leg"></div>
+    <div class="leg"><span class="sw" style="background:#2b2b2b"></span>terisi (tembok/perabot)</div>
+    <div class="leg"><span class="sw" style="background:#dbdbdb"></span>bebas (dalam ruangan)</div>
+    <div class="leg"><span class="sw" style="background:#5f5f5f"></span>luar ruangan (tidak ada data)</div>
+    <div class="note">Garis penuh = statis. Garis putus-putus panjang + tanda "dinamis" = benda dinamis. Garis putus-putus rapat abu-biru = meja (belum berkelas).<br>
+    Objek &lt; 20 cm: ukuran tampilan minimum 20 cm (tanda *).<br>
+    Hanya objek hasil deteksi yang digambar; benda yang tidak terdeteksi tidak muncul.<br>
+    Lapisan statis berasal dari S02b dan sama untuk semua sesi.</div>
+    <div class="note" id="info"></div>
+  </div>
+  <div id="main"><canvas id="cv"></canvas><div id="tip"></div><div id="help">roda: zoom · seret: geser · klik ganda: pas layar</div></div>
+</div>
+<script>
+const D=/*DATA*/null;
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),tip=document.getElementById('tip');
+document.getElementById('ket').textContent=D.ket;
+let sesi='S04',showS=true,showD=true,sc=100,ox=0,oy=0,hover=null,dpr=1;
+// peta hunian ke kanvas kecil: baris = X (turun), kolom = Y (kanan)
+const hc=document.createElement('canvas');hc.width=D.gy;hc.height=D.gx;
+(()=>{const c=hc.getContext('2d'),im=c.createImageData(D.gy,D.gx);
+ for(let i=0;i<D.gx*D.gy;i++){const v=D.hunian[i]?43:219;im.data[i*4]=im.data[i*4+1]=im.data[i*4+2]=v;im.data[i*4+3]=255}
+ c.putImageData(im,0,0)})();
+const S=['S02b','S03b','S04'];
+const sb=document.getElementById('sesi');
+S.forEach(s=>{const b=document.createElement('button');b.textContent=s;b.onclick=()=>{sesi=s;upd()};b.dataset.s=s;sb.appendChild(b)});
+const bS=document.getElementById('bStat'),bD=document.getElementById('bDyn');
+bS.onclick=()=>{showS=!showS;upd()};bD.onclick=()=>{showD=!showD;upd()};
+document.getElementById('bFit').onclick=()=>{fit();draw()};
+function objs(){return (showS?D.statis:[]).concat(showD?(D.dinamis[sesi]||[]):[])}
+function upd(){
+ [...sb.children].forEach(b=>b.classList.toggle('on',b.dataset.s===sesi));
+ bS.classList.toggle('on',showS);bD.classList.toggle('on',showD);
+ const L=document.getElementById('leg');L.innerHTML='';const seen={};
+ objs().forEach(o=>{if(seen[o.kelas])return;seen[o.kelas]=1;
+  const d=document.createElement('div');d.className='leg';
+  const sw=document.createElement('span');sw.className='sw';sw.style.background=o.warna;
+  if(o.label==='latar-meja'||o.dinamis)sw.style.borderStyle='dashed';
+  d.appendChild(sw);d.appendChild(document.createTextNode(o.kelas+(o.dinamis?' (dinamis)':'')));L.appendChild(d)});
+ const nd=(D.dinamis[sesi]||[]).length;
+ document.getElementById('info').textContent=`Sesi ${sesi}: ${D.statis.length} objek statis, ${nd} objek dinamis`+(nd?'':' (tidak ada voxel dinamis tersimpan untuk sesi ini)');
+ draw()}
+// dunia (x,y) -> layar: layar-x = Y, layar-y = X
+const W2S=(x,y)=>[ox+y*sc,oy+x*sc];
+function fit(){const r=cv.getBoundingClientRect(),m=D.margin,w=D.by+2*m,h=D.bx+2*m;
+ sc=Math.min(r.width/w,r.height/h)*0.96;ox=(r.width-w*sc)/2+m*sc;oy=(r.height-h*sc)/2+m*sc}
+function resize(){const r=cv.getBoundingClientRect();dpr=window.devicePixelRatio||1;cv.width=r.width*dpr;cv.height=r.height*dpr}
+function poly(p){ctx.beginPath();p.forEach(([x,y],i)=>{const[a,b]=W2S(x,y);i?ctx.lineTo(a,b):ctx.moveTo(a,b)});ctx.closePath()}
+function draw(){
+ const r=cv.getBoundingClientRect();ctx.setTransform(dpr,0,0,dpr,0,0);
+ ctx.fillStyle=getComputedStyle(document.body).getPropertyValue('--bg');ctx.fillRect(0,0,r.width,r.height);
+ const m=D.margin;let[a,b]=W2S(-m,-m);ctx.fillStyle='#5f5f5f';ctx.fillRect(a,b,(D.by+2*m)*sc,(D.bx+2*m)*sc);
+ [a,b]=W2S(0,0);ctx.imageSmoothingEnabled=false;ctx.drawImage(hc,a,b,D.by*sc,D.bx*sc);
+ ctx.strokeStyle='#000';ctx.lineWidth=2;ctx.setLineDash([]);ctx.strokeRect(a,b,D.by*sc,D.bx*sc);
+ // grid meter
+ ctx.fillStyle='#fff';ctx.font='12px system-ui';ctx.textAlign='center';ctx.textBaseline='bottom';
+ for(let y=0;y<=D.by+1e-6;y+=0.6){const[p,q]=W2S(-m,y);ctx.fillText(y.toFixed(1)+' m',p,q+16)}
+ ctx.textAlign='left';ctx.textBaseline='middle';
+ for(let x=0;x<=D.bx+1e-6;x+=0.6){const[p,q]=W2S(x,-m);ctx.fillText(x.toFixed(1),p+3,q)}
+ ctx.fillText('Y →',W2S(-m*0.45,D.by-0.25)[0],W2S(-m*0.45,0)[1]);
+ ctx.save();const[t1,t2]=W2S(D.bx-0.1,-m*0.55);ctx.translate(t1,t2);ctx.fillText('X ↓',0,0);ctx.restore();
+ // zona
+ ctx.strokeStyle='#3d7fe0';ctx.lineWidth=2.5;ctx.setLineDash([10,6]);
+ ctx.beginPath();[a,b]=W2S(2.4,0);ctx.moveTo(a,b);[a,b]=W2S(2.4,D.by);ctx.lineTo(a,b);
+ [a,b]=W2S(2.4,1.8);ctx.moveTo(a,b);[a,b]=W2S(D.bx,1.8);ctx.lineTo(a,b);ctx.stroke();ctx.setLineDash([]);
+ // objek, besar dulu
+ const O=objs().slice().sort((p,q)=>q.panjang*q.lebar-p.panjang*p.lebar);
+ O.forEach(o=>{const meja=o.label==='latar-meja';poly(o.sudut_tampil);
+  ctx.globalAlpha=meja?0.55:0.78;ctx.fillStyle=o.warna;ctx.fill();ctx.globalAlpha=1;
+  ctx.lineWidth=o===hover?5:3.5;ctx.strokeStyle=meja?'#30465e':'#1a1a1a';
+  ctx.setLineDash(meja?[5,4]:(o.dinamis?[12,6]:[]));ctx.stroke();ctx.setLineDash([]);
+  if(o.kecil){ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=1;poly(o.sudut);ctx.stroke()}});
+ const f=Math.max(13,Math.min(24,sc*0.15));
+ const placed=[];
+ O.forEach(o=>{let[p,q]=W2S(o.x,o.y);const q0=q;
+  const l1=o.kelas+(o.kecil?' *':''),l2=Math.round(o.tinggi*100)+' cm'+(o.dinamis?' · dinamis':'');
+  ctx.font=`bold ${f}px system-ui`;const w=Math.max(ctx.measureText(l1).width,ctx.measureText(l2).width)+12,hh=f*2.3;
+  for(const d of [0,1,2,-1,3,-2,4,-3,-4]){const qq=q0+d*(hh+4);
+   if(!placed.some(b=>Math.abs(p-b[0])<(w+b[2])/2&&Math.abs(qq-b[1])<(hh+b[3])/2)){q=qq;break}}
+  placed.push([p,q,w,hh]);
+  if(q!==q0){ctx.strokeStyle='#000';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(p,q0);ctx.lineTo(p,q);ctx.stroke()}
+  ctx.fillStyle='rgba(0,0,0,.62)';ctx.beginPath();ctx.roundRect?ctx.roundRect(p-w/2,q-f*1.15,w,f*2.3,5):ctx.rect(p-w/2,q-f*1.15,w,f*2.3);ctx.fill();
+  ctx.fillStyle='#fff';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(l1,p,q-f*0.55);
+  ctx.font=`${f*0.85}px system-ui`;ctx.fillText(l2,p,q+f*0.6)});
+ const zf=Math.max(13,Math.min(26,sc*0.17));ctx.font=`bold ${zf}px system-ui`;ctx.textAlign='center';
+ [[2.22,0.6,'Kamar'],[5.25,0.9,'Dapur (A)'],[5.25,2.7,'Ruang makan (B)']].forEach(([x,y,s])=>{
+  const[p,q]=W2S(x,y),w=ctx.measureText(s).width;ctx.fillStyle='rgba(255,255,255,.8)';ctx.fillRect(p-w/2-5,q-zf/2-3,w+10,zf+6);
+  ctx.fillStyle='#1f4e9a';ctx.fillText(s,p,q)});
+}
+function inside(px,py,p){let c=false;for(let i=0,j=p.length-1;i<p.length;j=i++){const[xi,yi]=W2S(...p[i]),[xj,yj]=W2S(...p[j]);
+ if((yi>py)!==(yj>py)&&px<(xj-xi)*(py-yi)/(yj-yi)+xi)c=!c}return c}
+let drag=null;
+cv.addEventListener('mousedown',e=>{drag=[e.clientX,e.clientY,ox,oy];cv.classList.add('drag')});
+window.addEventListener('mouseup',()=>{drag=null;cv.classList.remove('drag')});
+cv.addEventListener('mousemove',e=>{const r=cv.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top;
+ if(drag){ox=drag[2]+e.clientX-drag[0];oy=drag[3]+e.clientY-drag[1];tip.style.display='none';draw();return}
+ const O=objs().slice().sort((p,q)=>p.panjang*p.lebar-q.panjang*q.lebar);
+ const h=O.find(o=>inside(px,py,o.sudut_tampil))||null;
+ if(h!==hover){hover=h;draw()}
+ if(h){const f=v=>typeof v==='number'?v.toFixed(2).replace('.',','):v;
+  tip.innerHTML=`<b>${h.kelas}</b> (lapisan ${h.lapisan})<br>x ${f(h.x)} m · y ${f(h.y)} m<br>tinggi ${Math.round(h.tinggi*100)} cm · ukuran ${Math.round(h.panjang*100)} × ${Math.round(h.lebar*100)} cm${h.kecil?' (tampil min. 20 cm)':''}<br>confidence rata-rata: ${h.confidence}<br>frame terdeteksi: ${h.frame}<br>voxel 2 cm: ${h.n_voxel}`+(h.catatan?`<br><i>${h.catatan}</i>`:'');
+  tip.style.display='block';let tx=px+16,ty=py+16;if(tx+340>r.width)tx=px-340;tip.style.left=tx+'px';tip.style.top=Math.min(ty,r.height-140)+'px'}
+ else tip.style.display='none'});
+cv.addEventListener('mouseleave',()=>{tip.style.display='none';hover=null;draw()});
+cv.addEventListener('wheel',e=>{e.preventDefault();const r=cv.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top,k=Math.exp(-e.deltaY*0.0015);
+ const ns=Math.max(20,Math.min(3000,sc*k)),kk=ns/sc;ox=px-(px-ox)*kk;oy=py-(py-oy)*kk;sc=ns;draw()},{passive:false});
+cv.addEventListener('dblclick',()=>{fit();draw()});
+window.addEventListener('resize',()=>{resize();fit();draw()});
+resize();fit();upd();
+</script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+# A: latih di T1, uji di T2 (susunan baru, angka lebih jujur)
+train: train_T1.txt
+val: val_T2.txt
+nc: 25
+names:
+  0: table
+  1: bed
+  2: chair
+  3: dish_rack
+  4: water_gallon
+  5: bowl
+  6: plate
+  7: doll
+  8: tupperware
+  9: pot
+  10: book
+  11: laptop
+  12: bag
+  13: slippers
+  14: knife
+  15: spoon
+  16: fork
+  17: rice_ladle
+  18: comb
+  19: hair_clip
+  20: hanger
+  21: stick
+  22: bottle
+  23: shirt
+  24: cup

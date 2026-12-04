@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Peta 3D Ruangan</title>
+<style>
+  :root { --bg:#fcfcfb; --panel:#ffffff; --ink:#0b0b0b; --muted:#52514e; --line:#d9d8d3; --accent:#2a78d6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1a1a19; --panel:#242423; --ink:#f0efec; --muted:#c3c2b7; --line:#3a3a38; --accent:#3987e5; } }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--ink); font:14px/1.4 system-ui, sans-serif; }
+  #wrap { position:relative; width:100%; height:100%; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+  #panel { position:absolute; top:12px; left:12px; max-width:min(340px, calc(100% - 24px)); background:var(--panel);
+           border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  h1 { font-size:15px; margin:0 0 2px; }
+  .ket { color:#b4232a; font-weight:600; font-size:12px; margin-bottom:8px; }
+  .row { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; align-items:center; }
+  button { font:inherit; padding:4px 10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); border-radius:6px; cursor:pointer; }
+  button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+  label { display:inline-flex; gap:4px; align-items:center; cursor:pointer; }
+  #leg { display:grid; grid-template-columns:1fr 1fr; gap:2px 10px; font-size:12px; margin-top:6px; }
+  .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:middle; }
+  .muted { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="gl"></canvas>
+  <canvas id="ov"></canvas>
+  <div id="panel">
+    <h1>Peta 3D ruangan (5,4 x 3,6 m)</h1>
+    <div class="ket" id="ket"></div>
+    <div class="row" id="sesi"></div>
+    <div class="row">
+      <label><input type="checkbox" id="cbS" checked> lapisan statis</label>
+      <label><input type="checkbox" id="cbD" checked> lapisan dinamis</label>
+    </div>
+    <div class="row"><span class="muted">ukuran titik</span><input type="range" id="ps" min="1" max="8" value="3"></div>
+    <div id="leg"></div>
+    <div class="muted" id="info" style="margin-top:6px"></div>
+    <div class="muted">Seret = putar, roda = zoom, Shift + seret = geser.</div>
+  </div>
+</div>
+<script>
+const D = /*DATA*/null;
+const gl = document.getElementById('gl').getContext('webgl', {antialias:true});
+const ov = document.getElementById('ov'), ctx = ov.getContext('2d');
+document.getElementById('ket').textContent = D.ket.toUpperCase() + ' · kalibrasi ' + D.kal;
+
+function dec(b64, T) { if (!b64) return new T(0); const s = atob(b64), u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return new T(u.buffer); }
+function buat(lapis) { const p = dec(lapis.p, Float32Array), l = dec(lapis.l, Uint8Array), c = new Uint8Array(l.length * 3);
+  for (let i = 0; i < l.length; i++) { const w = D.warna[l[i]]; c[3*i] = w[0]; c[3*i+1] = w[1]; c[3*i+2] = w[2]; }
+  const bp = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.bufferData(gl.ARRAY_BUFFER, p, gl.STATIC_DRAW);
+  const bc = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bc); gl.bufferData(gl.ARRAY_BUFFER, c, gl.STATIC_DRAW);
+  const hit = {}; for (let i = 0; i < l.length; i++) hit[l[i]] = (hit[l[i]] || 0) + 1;
+  return {bp, bc, n: l.length, hit}; }
+const ST = buat(D.statis), DY = {}; for (const s in D.dinamis) DY[s] = buat(D.dinamis[s]);
+
+const vs = `attribute vec3 p; attribute vec3 c; uniform mat4 M; uniform float ps; varying vec3 vc;
+  void main(){ gl_Position = M*vec4(p,1.0); gl_PointSize = ps; vc = c; }`;
+const fs = `precision mediump float; varying vec3 vc; uniform float garis;
+  void main(){ gl_FragColor = vec4(vc,1.0); }`;
+function sh(t, s) { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; }
+const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(pr); gl.useProgram(pr);
+const aP = gl.getAttribLocation(pr, 'p'), aC = gl.getAttribLocation(pr, 'c'), uM = gl.getUniformLocation(pr, 'M'), uS = gl.getUniformLocation(pr, 'ps');
+
+// garis: sumbu, batas ruangan, sekat zona
+const G = [], GC = [];
+function seg(a, b, w) { G.push(...a, ...b); GC.push(...w, ...w); }
+seg([0,0,0],[5.9,0,0],[227,73,72]); seg([0,0,0],[0,4.1,0],[27,175,122]); seg([0,0,0],[0,0,2.7],[42,120,214]);
+const abu = [120,120,120];
+seg([0,0,0],[5.4,0,0],abu); seg([5.4,0,0],[5.4,3.6,0],abu); seg([5.4,3.6,0],[0,3.6,0],abu); seg([0,3.6,0],[0,0,0],abu);
+seg([2.4,0,0],[2.4,3.6,0],abu); seg([2.4,1.8,0],[5.4,1.8,0],abu);
+const gb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, gb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(G), gl.STATIC_DRAW);
+const gcb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, gcb); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(GC), gl.STATIC_DRAW);
+
+// matriks (kolom-mayor)
+function mul(a, b) { const o = new Float32Array(16); for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+  let s = 0; for (let k = 0; k < 4; k++) s += a[k*4+j] * b[i*4+k]; o[i*4+j] = s; } return o; }
+function persp(f, as, n, fa) { const t = 1/Math.tan(f/2); return new Float32Array([t/as,0,0,0, 0,t,0,0, 0,0,(fa+n)/(n-fa),-1, 0,0,2*fa*n/(n-fa),0]); }
+function look(e, c, u) { let z = [e[0]-c[0], e[1]-c[1], e[2]-c[2]]; let l = Math.hypot(...z); z = z.map(v => v/l);
+  let x = [u[1]*z[2]-u[2]*z[1], u[2]*z[0]-u[0]*z[2], u[0]*z[1]-u[1]*z[0]]; l = Math.hypot(...x); x = x.map(v => v/l);
+  const y = [z[1]*x[2]-z[2]*x[1], z[2]*x[0]-z[0]*x[2], z[0]*x[1]-z[1]*x[0]];
+  return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+    -(x[0]*e[0]+x[1]*e[1]+x[2]*e[2]), -(y[0]*e[0]+y[1]*e[1]+y[2]*e[2]), -(z[0]*e[0]+z[1]*e[1]+z[2]*e[2]), 1]); }
+
+let az = -2.6, el = 0.75, dist = 8.5, tgt = [2.7, 1.8, 0.4], sesi = 'S04', drag = null, M = null;
+function proj(p) { const v = [p[0], p[1], p[2], 1], o = [0,0,0,0];
+  for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) o[j] += M[k*4+j] * v[k];
+  if (o[3] <= 0) return null; return [(o[0]/o[3]*0.5+0.5)*ov.clientWidth, (1-(o[1]/o[3]*0.5+0.5))*ov.clientHeight]; }
+
+function gambarLapis(L) { if (!L || !L.n) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, L.bp); gl.vertexAttribPointer(aP, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, L.bc); gl.vertexAttribPointer(aC, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+  gl.drawArrays(gl.POINTS, 0, L.n); }
+
+function render() {
+  const dpr = window.devicePixelRatio || 1, cv = gl.canvas, w = cv.clientWidth, h = cv.clientHeight;
+  for (const c of [cv, ov]) { if (c.width !== w*dpr || c.height !== h*dpr) { c.width = w*dpr; c.height = h*dpr; } }
+  gl.viewport(0, 0, cv.width, cv.height);
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  gl.clearColor(dark ? 0.10 : 0.99, dark ? 0.10 : 0.99, dark ? 0.098 : 0.984, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  const eye = [tgt[0] + dist*Math.cos(el)*Math.cos(az), tgt[1] + dist*Math.cos(el)*Math.sin(az), tgt[2] + dist*Math.sin(el)];
+  M = mul(persp(0.8, w/h, 0.05, 100), look(eye, tgt, [0,0,1]));
+  gl.uniformMatrix4fv(uM, false, M); gl.uniform1f(uS, +document.getElementById('ps').value * dpr);
+  gl.enableVertexAttribArray(aP); gl.enableVertexAttribArray(aC);
+  if (document.getElementById('cbS').checked) gambarLapis(ST);
+  if (document.getElementById('cbD').checked) gambarLapis(DY[sesi]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gb); gl.vertexAttribPointer(aP, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gcb); gl.vertexAttribPointer(aC, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+  gl.drawArrays(gl.LINES, 0, G.length/3);
+  // label sumbu (meter)
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = dark ? '#c3c2b7' : '#52514e';
+  const tx = (p, s) => { const q = proj(p); if (q) ctx.fillText(s, q[0]+3, q[1]-3); };
+  for (let i = 1; i <= 5; i++) tx([i,0,0], i + ' m'); for (let i = 1; i <= 3; i++) tx([0,i,0], i + ' m');
+  for (let i = 1; i <= 2; i++) tx([0,0,i], i + ' m');
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  tx([5.95,0,0], 'X'); tx([0,4.15,0], 'Y'); tx([0,0,2.75], 'Z'); tx([0,0,0], 'O (K1)');
+  ctx.font = '12px system-ui, sans-serif';
+  tx([1.2,1.8,0.02], 'kamar'); tx([3.9,0.9,0.02], 'dapur A'); tx([3.9,2.7,0.02], 'ruang makan B');
+}
+
+function legenda() {
+  const hit = {}; const add = L => { if (L) for (const k in L.hit) hit[k] = (hit[k] || 0) + L.hit[k]; };
+  if (document.getElementById('cbS').checked) add(ST); if (document.getElementById('cbD').checked) add(DY[sesi]);
+  const el_ = document.getElementById('leg'); el_.innerHTML = '';
+  D.label.forEach((n, i) => { if (!hit[i]) return; const w = D.warna[i];
+    el_.insertAdjacentHTML('beforeend', `<div><span class="sw" style="background:rgb(${w})"></span>${n} (${hit[i]})</div>`); });
+  document.getElementById('info').textContent = `Sesi ${sesi}: statis ${ST.n} titik (S02b), dinamis ${DY[sesi].n} titik; voxel tampilan 4 cm.`;
+}
+const sb = document.getElementById('sesi');
+['S02b', 'S03b', 'S04'].forEach(s => { const b = document.createElement('button'); b.textContent = s;
+  b.onclick = () => { sesi = s; [...sb.children].forEach(x => x.classList.toggle('on', x.textContent === s)); legenda(); render(); };
+  sb.appendChild(b); });
+[...sb.children].forEach(x => x.classList.toggle('on', x.textContent === sesi));
+for (const id of ['cbS', 'cbD']) document.getElementById(id).onchange = () => { legenda(); render(); };
+document.getElementById('ps').oninput = render;
+ov.style.pointerEvents = 'none';
+const c0 = gl.canvas;
+c0.addEventListener('pointerdown', e => { drag = {x: e.clientX, y: e.clientY, pan: e.shiftKey}; c0.setPointerCapture(e.pointerId); });
+c0.addEventListener('pointermove', e => { if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) { const s = dist * 0.0015; tgt[0] += (Math.sin(az)*dx - Math.cos(az)*dy*0) * s; tgt[1] += (-Math.cos(az)*dx) * s; tgt[2] += dy * s; }
+  else { az -= dx * 0.008; el = Math.max(-0.2, Math.min(1.55, el + dy * 0.008)); }
+  render(); });
+c0.addEventListener('pointerup', () => drag = null);
+c0.addEventListener('wheel', e => { e.preventDefault(); dist = Math.max(1, Math.min(30, dist * Math.exp(e.deltaY * 0.001))); render(); }, {passive:false});
+addEventListener('resize', render);
+legenda(); render();
+</script>
+</body>
+</html>
